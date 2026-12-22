@@ -9,7 +9,11 @@ Docker daemon and each deployment gets one public port. This wrapper:
    (sinhong2011/tradermemos-api + -web), picks the linux/arm64 variant,
    verifies layer digests, and extracts ONLY the API binary (/server)
    and the built SPA (/usr/share/nginx/html) into the data dir.
-   One-time ~76 MB; skipped while the pinned tag is unchanged.
+   For the pinned tag only the 3 layers that actually contain those
+   files are downloaded (~16 MB, verified 2026-12-22; base-OS/nginx
+   layers skipped); other tags download all layers. Layers are cached
+   in the data dir (resumable) until extraction succeeds, so a crash
+   loop never re-hammers Docker Hub. Skipped while tag unchanged.
 2. Runs the API binary on a private localhost port with SQLite +
    attachments + backups under the data dir (phone Home, persistent).
 3. Serves the SPA and reverse-proxies /api/, /docs, /openapi.yaml,
@@ -43,6 +47,22 @@ from urllib.parse import unquote, urlparse
 PINNED_TAG = "0.17.0"
 API_REPO = "sinhong2011/tradermemos-api"
 WEB_REPO = "sinhong2011/tradermemos-web"
+# Layers of pinned 0.17.0 that contain payload files (both arches,
+# verified against Docker Hub 2026-12-22): api /server + /tradermemos,
+# web SPA under usr/share/nginx/html. All other layers are base OS /
+# nginx and are skipped for the pinned tag only.
+KNOWN_PAYLOAD_LAYERS = {
+    API_REPO: {
+        "sha256:e952a582e0144f6614bf99a2b9eb1d9693b90d04affdcc1199edc45b16d93ff4",  # arm64 /server
+        "sha256:9bb508aa353f3b816b3d1cca5d65108755db3b83250b650fbceb2b4934e70937",  # arm64 /tradermemos
+        "sha256:5f1b8c575b8efb07d4395925fbaccd569c94b87361e4e0aa2cdcfe57ccf680ad",  # amd64 /server
+        "sha256:7dbc9cf81cd33c06a15dc6f7811a6dac7e46ec93b041a8035a538ac8318c339d",  # amd64 /tradermemos
+    },
+    WEB_REPO: {
+        "sha256:e9a360acb755927b896b5ad4265ab8c424e443c0a6247190e71510ae12249416",  # arm64 SPA
+        "sha256:1a0dd49053d92391da2e0794dd46a26a533b5177ebea74d7c8acb49042886401",  # amd64 SPA
+    },
+}
 PROXY_PREFIXES = ("/api/", "/docs", "/openapi.yaml", "/healthz")
 HOP_HEADERS = {"connection", "keep-alive", "transfer-encoding", "te",
                "trailer", "upgrade", "proxy-authorization", "proxy-authenticate"}
@@ -91,34 +111,127 @@ def _arm64_layers(repo, tag):
     return tok, manifest.get("layers", [])
 
 
-def _download_layer(repo, tok, layer, dest: Path):
-    url = f"https://registry-1.docker.io/v2/{repo}/blobs/{layer['digest']}"
+def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
-    with _get(url, {"Authorization": f"Bearer {tok}"}, timeout=300) as r, open(dest, "wb") as f:
+    with open(path, "rb") as f:
         while True:
-            chunk = r.read(1 << 20)
+            chunk = f.read(1 << 20)
             if not chunk:
                 break
             h.update(chunk)
-            f.write(chunk)
+    return "sha256:" + h.hexdigest()
+
+
+def _download_layer(repo, tok, layer, cache: Path) -> Path:
+    """Download a layer into the cache dir, resumable and reusable.
+
+    A verified cached layer is reused with no network. A partial
+    download (.part) resumes via Range when the CDN honours it and
+    restarts cleanly when it does not. Digest always verified.
+    """
+    cache.mkdir(parents=True, exist_ok=True)
+    dest = cache / (layer["digest"].split(":", 1)[1] + ".tar")
+    if dest.exists():
+        if _sha256_file(dest) == layer["digest"]:
+            log(f"layer cache hit {layer['digest'][:19]}")
+            return dest
+        dest.unlink()
+    part = dest.with_suffix(".part")
+    offset = part.stat().st_size if part.exists() else 0
+    if offset >= layer.get("size", 0) and offset:
+        if _sha256_file(part) == layer["digest"]:
+            part.rename(dest)
+            return dest
+        part.unlink()
+        offset = 0
+    url = f"https://registry-1.docker.io/v2/{repo}/blobs/{layer['digest']}"
+    headers = {"Authorization": f"Bearer {tok}"}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    with _get(url, headers, timeout=300) as r:
+        append = bool(offset) and getattr(r, "status", 200) == 206
+        h = hashlib.sha256()
+        if append:
+            with open(part, "rb") as f:
+                while True:
+                    chunk = f.read(1 << 20)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            log(f"resuming layer {layer['digest'][:19]} at {offset} bytes")
+        with open(part, "ab" if append else "wb") as f:
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+                f.write(chunk)
     if "sha256:" + h.hexdigest() != layer["digest"]:
-        dest.unlink(missing_ok=True)
+        part.unlink(missing_ok=True)
         raise RuntimeError(f"layer digest mismatch for {repo} {layer['digest']}")
+    part.rename(dest)
+    return dest
 
 
-def _extract_selected(tar_path: Path, wanted, out: Path):
+def _api_wanted(name: str):
+    """Real 0.17.0 layout: /server and /tradermemos at image root."""
+    base = name.rsplit("/", 1)[-1]
+    if base in ("server", "tradermemos") and name.count("/") <= 2:
+        return base
+    return None
+
+
+WEB_ROOTS = ("usr/share/nginx/html/", "var/www/html/", "app/dist/",
+             "app/build/", "dist/", "build/")
+
+
+def _web_wanted(name: str):
+    """Real 0.17.0 layout: usr/share/nginx/html/{index.html,assets/...}.
+
+    Destination MUST keep the web/ prefix: extraction root is the
+    payload dir, the SPA lives in payload/web (the 2026-12-22 bug was
+    stripping the image prefix without re-adding web/, so index.html
+    landed in payload/ and the completeness check always failed).
+    """
+    for root in WEB_ROOTS:
+        if name.startswith(root) and len(name) > len(root):
+            return "web/" + name[len(root):]
+    return None
+
+
+def _extract_selected(tar_path: Path, wanted, out: Path) -> int:
     """wanted: fn(member_name) -> relative dest path or None."""
+    count = 0
     with tarfile.open(tar_path, "r:*") as tf:
         for member in tf:
             name = member.name.lstrip("./")
+            if "/.wh." in "/" + name:  # OCI whiteout marker
+                continue
             rel = wanted(name)
-            if rel is None or not member.isfile():
+            if rel is None or not (member.isfile() or member.islnk()):
+                continue
+            if rel.startswith("/") or ".." in Path(rel).parts:
                 continue
             target = out / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             src = tf.extractfile(member)
+            if src is None:
+                continue
             with open(target, "wb") as f:
                 shutil.copyfileobj(src, f)
+            count += 1
+    return count
+
+
+def _select_layers(repo, tag, layers):
+    """Pinned tag: only layers known to contain payload files."""
+    if tag == PINNED_TAG:
+        known = [l for l in layers if l["digest"] in KNOWN_PAYLOAD_LAYERS.get(repo, set())]
+        if known:
+            if len(known) < len(layers):
+                log(f"{repo}: downloading {len(known)}/{len(layers)} layers (rest are base OS)")
+            return known
+    return layers
 
 
 def ensure_payload(dd: Path, tag: str) -> Path:
@@ -131,34 +244,45 @@ def ensure_payload(dd: Path, tag: str) -> Path:
         return payload
     if os.environ.get("TM_SKIP_FETCH") == "1":
         raise RuntimeError("TM_SKIP_FETCH=1 but payload missing/incomplete")
-    log(f"fetching TraderMemos {tag} arm64 payload from Docker Hub ...")
+    log(f"fetching TraderMemos {tag} payload from Docker Hub ...")
     tmp = dd / "payload.tmp"
     shutil.rmtree(tmp, ignore_errors=True)
     (tmp / "web").mkdir(parents=True)
-    jobs = [
-        (API_REPO, lambda n: n if n in ("server", "tradermemos") else None),
-        (WEB_REPO, lambda n: n[len("usr/share/nginx/html/"):]
-         if n.startswith("usr/share/nginx/html/") and len(n) > 21 else None),
-    ]
-    for repo, wanted in jobs:
+    cache = dd / ".layer-cache"
+    for repo, wanted in ((API_REPO, _api_wanted), (WEB_REPO, _web_wanted)):
         tok, layers = _arm64_layers(repo, tag)
-        for i, layer in enumerate(layers):
-            blob = dd / f".layer-{i}.tar"
-            _download_layer(repo, tok, layer, blob)
-            try:
-                _extract_selected(blob, wanted, tmp)
-            finally:
-                blob.unlink(missing_ok=True)
+        for layer in _select_layers(repo, tag, layers):
+            blob = _download_layer(repo, tok, layer, cache)
+            n = _extract_selected(blob, wanted, tmp)
+            log(f"{repo} layer {layer['digest'][:19]}: extracted {n} files")
     if not (tmp / "server").exists() or not (tmp / "web" / "index.html").exists():
-        raise RuntimeError("payload extraction incomplete (server or web/index.html missing)")
+        found = sorted(p.name for p in tmp.iterdir())
+        raise RuntimeError(
+            "payload extraction incomplete (server or web/index.html "
+            f"missing); extracted top-level: {found}; layer cache kept "
+            f"in {cache} for retry")
     os.chmod(tmp / "server", 0o755)
     if (tmp / "tradermemos").exists():
         os.chmod(tmp / "tradermemos", 0o755)
     (tmp / ".version").write_text(tag)
     shutil.rmtree(payload, ignore_errors=True)
     tmp.rename(payload)
+    shutil.rmtree(cache, ignore_errors=True)  # success: reclaim ~16 MB
     log(f"payload {tag} ready")
     return payload
+
+
+def ensure_payload_or_backoff(dd: Path, tag: str) -> Path:
+    """On failure sleep before exiting so a Homedroid restart loop is
+    gentle (default 60s) instead of hammering Docker Hub."""
+    try:
+        return ensure_payload(dd, tag)
+    except Exception as e:
+        wait = float(os.environ.get("TM_FAIL_BACKOFF_S", "60"))
+        log(f"payload fetch failed: {e}; sleeping {wait:g}s before exit")
+        if wait > 0:
+            time.sleep(wait)
+        raise
 
 
 # ---------- API child process ----------
@@ -307,7 +431,7 @@ def main():
     (dd / "attachments").mkdir(exist_ok=True)
     (dd / "backups").mkdir(exist_ok=True)
     tag = os.environ.get("TM_IMAGE_TAG", PINNED_TAG)
-    payload = ensure_payload(dd, tag)
+    payload = ensure_payload_or_backoff(dd, tag)
     api_port = int(os.environ.get("TM_API_PORT", "18080"))
     public_port = int(os.environ.get("PORT", "3003"))
 

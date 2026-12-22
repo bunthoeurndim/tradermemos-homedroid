@@ -17,7 +17,7 @@ Upstream: https://github.com/sinhong2011/TraderMemos (AGPL-3.0), pinned **0.17.0
 - So `main.py` (stdlib Python, proven runtime) on first start:
   1. pulls `sinhong2011/tradermemos-api:0.17.0` + `-web:0.17.0` arm64
      layers from Docker Hub registry API, verifies sha256 digests,
-     extracts only `/server` (+CLI) and the SPA `dist` (~76 MB download,
+     extracts only `/server` (+CLI) and the SPA `dist` (~16 MB download for pinned tag — only payload layers,
      one-time; re-fetch only when the pinned tag changes);
   2. runs the API on private `127.0.0.1:18080`;
   3. serves SPA + proxies `/api/`, `/docs`, `/openapi.yaml`, `/healthz`
@@ -75,7 +75,7 @@ into the dashboard.
    build command: *(none / `true`)*, start command: `python3 main.py`,
    env `PORT=3003`, `TZ=Asia/Phnom_Penh`. Auto-redeploy on branch change ON
    (same as watcher/depth).
-3. **First start** downloads payload (~76 MB) — watch logs for
+3. **First start** downloads payload (~16 MB, cached/resumable; failure sleeps 60s before exit) — watch logs for
    `payload 0.17.0 ready` then `journal on :3003`. Verify on LAN/phone:
    `http://192.168.18.132:3003/healthz` and the setup wizard loads.
    ⚠️ Claim the owner account **before** publishing the subdomain
