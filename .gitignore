@@ -1,0 +1,6 @@
+data/
+__pycache__/
+*.db
+*.db-wal
+*.db-shm
+.jwt_secret
